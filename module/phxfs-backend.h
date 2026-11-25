@@ -15,6 +15,7 @@
  *   CONFIG_PHXFS_VENDOR_AMD
  *   CONFIG_PHXFS_VENDOR_HUAWEI
  *   CONFIG_PHXFS_VENDOR_ILUVATAR
+ *   CONFIG_PHXFS_VENDOR_BIREN
  *
  * Single-vendor-per-machine assumption: only one backend is compiled in.
  */
@@ -35,6 +36,8 @@
 #define PHXFS_PCI_VENDOR_ID 0x1e3e
 /* MR-V100 / TG-V300 show up as Processing accelerators, class 0x1200. */
 #define PHXFS_PCI_ACCEL_CLASS 0x1200
+#elif defined(CONFIG_PHXFS_VENDOR_BIREN)
+#define PHXFS_PCI_VENDOR_ID 0x1EE0
 #else
 /* Default to NVIDIA for backward compatibility */
 #define PHXFS_PCI_VENDOR_ID 0x10DE
