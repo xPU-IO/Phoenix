@@ -37,6 +37,8 @@ extern int amd_backend_register(void);
 extern int huawei_backend_register(void);
 #elif defined(CONFIG_PHXFS_VENDOR_ILUVATAR)
 extern int iluvatar_backend_register(void);
+#elif defined(CONFIG_PHXFS_VENDOR_BIREN)
+extern int biren_backend_register(void);
 #else
 extern int nvidia_backend_register(void);
 #endif
@@ -53,6 +55,8 @@ int phxfs_p2p_backend_init(void)
 	ret = huawei_backend_register();
 #elif defined(CONFIG_PHXFS_VENDOR_ILUVATAR)
 	ret = iluvatar_backend_register();
+#elif defined(CONFIG_PHXFS_VENDOR_BIREN)
+	ret = biren_backend_register();
 #else
 	ret = nvidia_backend_register();
 #endif

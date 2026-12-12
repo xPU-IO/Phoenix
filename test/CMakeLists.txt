@@ -34,10 +34,13 @@ add_executable (bar_holder kernel_module_matrix/bar_holder.c)
 # MACA cu-bridge) build from cuda/*.cu; AMD builds from amd/*.hip
 # (hipify-perl output — regenerate with: hipify-perl cuda/test_X.cu > amd/test_X.hip).
 # Iluvatar has no GPU language target: its tests are plain C++.
+# BIREN (Biren BR200) builds from biren/*.su via the brcc compiler.
 if (PHXFS_VENDOR STREQUAL "AMD")
     add_subdirectory (amd)
 elseif (PHXFS_VENDOR STREQUAL "ILUVATAR")
     add_subdirectory (iluvatar)
+elseif (PHXFS_VENDOR STREQUAL "BIREN")
+    add_subdirectory (biren)
 else ()
     add_subdirectory (cuda)
 endif ()
