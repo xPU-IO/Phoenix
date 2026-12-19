@@ -317,6 +317,16 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    int count = 0;
+    cudaError_t rc = cudaGetDeviceCount(&count);
+    CHECK(rc == cudaSuccess, "query visible GPU count");
+    if (rc == cudaSuccess) {
+        phxfs_find_dev(count);
+        cudaError_t err = cudaGetLastError();
+        CHECK(err == cudaSuccess, "probe of invisible GPU %d leaves CUDA clean (%s)",
+              count, cudaGetErrorString(err));
+    }
+
     test_basic_regmem(dev_id);
     test_multiple_regmem(dev_id);
     test_various_sizes(dev_id);
