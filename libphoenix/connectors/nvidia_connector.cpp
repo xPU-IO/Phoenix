@@ -60,6 +60,11 @@ static bool bdf_equal(const char *a, const std::string &b)
 
 static int nvidia_find_device_uncached(int cuda_gpu_id)
 {
+    int n_gpus = 0;
+    if (cudaGetDeviceCount(&n_gpus) != cudaSuccess ||
+        cuda_gpu_id < 0 || cuda_gpu_id >= n_gpus)
+        return -1;
+
     /* Full PCI bus id "domain:bus:device.function" straight from CUDA — no
      * assumption that the function is 0, and no fragile separator parsing. */
     char cuda_bdf[32];
