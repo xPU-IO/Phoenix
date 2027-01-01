@@ -209,19 +209,16 @@ const char *phxfs_io_engine_name(void);
  * Stream-ordered asynchronous I/O (host-function model)
  *
  * phxfs_read_stream / phxfs_write_stream present a cuFile/uGDS-like async
- * API. Ordering model: the DMA runs INSIDE a host callback that CUDA
- * enqueues on the user stream (cudaLaunchHostFunc semantics). CUDA
- * guarantees the callback is "called after currently enqueued work and
- * will block work added after it", so
+ * API. The transfer is ordered after earlier work and before later
+ * work on the supplied stream. A host callback performs the I/O or waits
+ * for a dedicated worker that starts only after the preceding work:
  *
  *   - a READ's later consumers on the stream see the DMA'd data,
  *   - a WRITE's preceding gather kernels complete before the DMA reads.
  *
- * ...by construction — no events, no drain loop, no submit-vs-consumer
- * race. A bare cudaStreamSynchronize() on the caller side is therefore
- * ALWAYS safe (this differs from the earlier event-bridge design).
- * Consecutive submissions on one stream execute in submission order
- * (consecutive host functions are officially supported).
+ * A bare stream synchronization suffices. FULL submissions may share
+ * a stream with other submitters. CUDA determines the order of concurrent
+ * submissions, and each FULL I/O occupies a single position in that order.
  *
  * There is NO stream registration: like cuFileReadAsync / cuFileWriteAsync,
  * every submission carries the stream handle; there is no per-stream

@@ -91,23 +91,9 @@ struct devconn_ops {
      * stream API — phxfs_read_stream / phxfs_write_stream fail with
      * -EOPNOTSUPP when it is NULL).
      *
-     * Model: the DMA itself is host-driven (io_uring/P2P or pread) and
-     * unknown to CUDA. Instead of bridging its completion into the stream
-     * with events, the DMA runs INSIDE a host callback enqueued on the
-     * user stream:
-     *
-     *   launch_host_func(stream, fn, arg)  ==  cudaLaunchHostFunc
-     *
-     * CUDA guarantees the callback is "called after currently enqueued work
-     * and will block work added after it" — so a READ's consumers and a
-     * WRITE's preceding gather are ordered correctly BY CONSTRUCTION, with
-     * no events, no drain loop, and no submit-vs-consumer race. A bare
-     * cudaStreamSynchronize is always safe for callers.
-     *
-     * launch_host_func: enqueue fn(arg) on `stream` (the user stream).
-     *        The callback MUST NOT make CUDA API calls (CUDA rule); the
-     *        core therefore runs only the pure pread/pwrite leg inside
-     *        it.
+     * Enqueue fn(arg) after all prior stream work and block subsequent
+     * work until it returns. The callback must not call the device runtime.
+     * This is also the fallback when launch_full_io cannot use a worker.
      */
     int   (*launch_host_func)(void *stream,
                               void (*fn)(void *), void *arg);
@@ -136,6 +122,13 @@ struct devconn_ops {
      */
     void  (*range_push)(const char *name);
     void  (*range_pop)(void);
+
+    /* Optional FULL-mode scheduling. Provide the same stream ordering and
+     * completion guarantees as launch_host_func. Release cached resources
+     * on the last close, after users have synchronized their streams. */
+    int   (*launch_full_io)(int device_id, void *stream,
+                            void (*fn)(void *), void *arg);
+    void  (*release_full_io)(int device_id);
 };
 
 /*

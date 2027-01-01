@@ -7,7 +7,7 @@
 // THE discriminating test is the "no-drain consume" pattern: submit reads
 // on a stream and IMMEDIATELY enqueue a verify kernel on the very same
 // stream — no host sync of any kind in between.
-// With the host-function model the callback (which runs the DMA) blocks
+// The callback waits for or runs the DMA, and blocks
 // everything enqueued after it, so the kernel must see the DMA'd data by
 // construction. The earlier event-bridge design failed exactly this
 // pattern (the wait-event was enqueued from a background thread and
@@ -16,6 +16,7 @@
 // Build: via CMake (make test_stream)
 // Run:   ./test_stream [file] [cuda_gpu] (default TEST_FILE and visible ordinal 0)
 
+#include <thread>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -211,7 +212,8 @@ int main(int argc, char **argv) {
     }
 
     cudaStream_t s1, s2;
-    cudaStreamCreate(&s1);
+    // Exercise worker scheduling on s1 and the regular callback on s2.
+    cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking);
     cudaStreamCreate(&s2);
 
     // Shared read fd for the read rounds (O_DIRECT as everywhere).
@@ -227,7 +229,7 @@ int main(int argc, char **argv) {
             h_foff[i]  = (off_t)i * CHUNK;
             h_boff[i]  = (off_t)i * CHUNK;
         }
-        cudaMemset(g_bad, 0, sizeof(unsigned int));
+        cudaMemsetAsync(g_bad, 0, sizeof(unsigned int), s1);
         int submitted = 0;
         for (int i = 0; i < NCHUNK; i++) {
             int rc = phxfs_read_stream(rfd,
@@ -256,25 +258,34 @@ int main(int argc, char **argv) {
     }
 
     // T2: interleaved submit/consume (read_i, verify_i, read_i+1, ...) --
-    // Even tighter: each verify kernel is enqueued between read
-    // submissions, so the ordering must hold mid-batch too.
-    {
-        cudaMemset(gbuf, 0xAB, BUF_SZ);   // poison
-        cudaMemset(g_bad, 0, sizeof(unsigned int));
-        int submitted = 0;
-        for (int i = 0; i < NCHUNK; i++) {
-            h_nbyte[i] = CHUNK;
-            h_foff[i]  = (off_t)i * CHUNK;
-            h_boff[i]  = (off_t)i * CHUNK;
-            if (phxfs_read_stream(rfd,
-                                  gbuf, &h_nbyte[i], &h_boff[i], &h_foff[i],
-                                  &h_bdone[i], s1) == 0)
-                submitted++;
-            verify_words<<<(CHUNK / 8) / 256, 256, 0, s1>>>(
-                gbuf + (size_t)i * CHUNK / 8, (uint64_t)i * CHUNK,
-                CHUNK / 8, g_bad);
-        }
-        CHECK(submitted == NCHUNK, "T2 submitted %d interleaved reads", submitted);
+    // Repeat on a shared FULL stream. Each thread owns disjoint chunks,
+    // so every read has one expected result regardless of the interleaving.
+    const int max_threads = phxfs_get_map_mode(dev) == 0 ? 2 : 1;
+    for (int threads = 1; threads <= max_threads; ++threads) {
+        cudaMemsetAsync(g_bad, 0, sizeof(unsigned int), s1);
+        int submitted[2] = {};
+        auto submit = [&](int id) {
+            if (cudaSetDevice(dev) != cudaSuccess)
+                return;
+            for (int i = id; i < NCHUNK; i += threads) {
+                auto *chunk = gbuf + (size_t)i * CHUNK / 8;
+                if (cudaMemsetAsync(chunk, 0xAB, CHUNK, s1) != cudaSuccess ||
+                    phxfs_read_stream(rfd, gbuf, &h_nbyte[i], &h_boff[i],
+                                      &h_foff[i], &h_bdone[i], s1) != 0)
+                    return;
+                ++submitted[id];
+                verify_words<<<(CHUNK / 8) / 256, 256, 0, s1>>>(
+                    chunk, (uint64_t)i * CHUNK, CHUNK / 8, g_bad);
+            }
+        };
+        std::thread other;
+        if (threads == 2)
+            other = std::thread(submit, 1);
+        submit(0);
+        if (other.joinable())
+            other.join();
+        CHECK(submitted[0] + submitted[1] == NCHUNK,
+              "T2 submitted all reads (%d threads)", threads);
         CHECK(cudaStreamSynchronize(s1) == cudaSuccess, "T2 sync clean");
         unsigned int bad = 1;
         cudaMemcpy(&bad, g_bad, sizeof(unsigned int), cudaMemcpyDeviceToHost);
@@ -359,6 +370,8 @@ int main(int argc, char **argv) {
     // (No registration model: an unregistered stream works on first use.)
     {
         cudaMemset(g_bad, 0, sizeof(unsigned int));
+        // Both streams update the same counter. Only s2 waits on stream 0.
+        CHECK(cudaStreamSynchronize(0) == cudaSuccess, "T6 counter initialized");
         size_t n1 = CHUNK, n2 = CHUNK;
         off_t f1 = 0, f2 = CHUNK, b1 = 0, b2 = 2 * CHUNK;
         ssize_t bd1 = 0, bd2 = 0;

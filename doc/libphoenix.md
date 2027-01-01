@@ -193,7 +193,9 @@ int phxfs_write_stream(int fd, void *buf, size_t *nbytes,
                        ssize_t *bytes_done, void *stream);
 ```
 
-There is no stream registration: every submission carries the stream handle. The DMA runs inside a host callback enqueued on the user stream (the connector's `launch_host_func` primitive), which the runtime guarantees to run after previously enqueued work and to block work enqueued after it — so a READ's later consumers and a WRITE's preceding kernels are ordered by construction, a bare stream synchronize is always safe, and consecutive submissions on one stream execute in submission order.
+Each call takes a stream handle. A stream synchronization waits for both the transfer and its byte count. Threads may share a FULL stream. CUDA orders concurrent submissions, so callers only need to coordinate if they require a specific order.
+
+**NVIDIA FULL mode.** Phoenix can overlap transfers on nonblocking streams without configuration. A single CUDA graph launch places an event and a host callback together on the stream. If the event is already complete, a CPU worker can start the I/O and the callback waits for it. Otherwise the callback runs the I/O itself. The same fallback applies to ineligible streams and when all slots are busy.
 
 Contract highlights:
 
@@ -226,8 +228,8 @@ Pick STAGING when the same GPU memory must also be RDMA-registered (NCCL, GPUDir
 | Dimension | Single-request | Sync batch | Async batch | Stream-ordered |
 |---|---|---|---|---|
 | Call shape | one transfer per call, blocks | N requests per call, blocks until all complete | N requests, returns a handle immediately | one transfer attached to the caller's device compute stream |
-| I/O concurrency | none | internal worker pool | internal worker pool | none |
-| Measured throughput (4-disk RAID0, reference) | ~10–15 GiB/s per request; ~2.6 GiB/s in a per-chunk loop | ~25 GiB/s for one large batch (saturates the array) | ~25 GiB/s for one large batch (saturates the array) | comparable to single-request |
+| I/O concurrency | none | internal worker pool | internal worker pool | up to four workers across eligible NVIDIA FULL streams |
+| Measured throughput (4-disk RAID0, reference) | ~10–15 GiB/s per request; ~2.6 GiB/s in a per-chunk loop | ~25 GiB/s for one large batch (saturates the array) | ~25 GiB/s for one large batch (saturates the array) | depends on stream readiness and concurrency |
 | Compute/I/O overlap | none | none (blocks; a pybind layer may release the GIL) | yes: submit, compute, then wait | yes: guaranteed by compute-stream ordering |
 | Ordering | program order | requests within a batch are independent | multiple submits execute in submission order | strictly ordered against other ops on the stream |
 | Registration protection during transfer | internal reference held; a concurrent dereg blocks until the transfer completes | internal reference held; a concurrent dereg blocks until the batch completes | internal reference held; a concurrent dereg blocks until the batch completes | none: synchronize the stream before deregistering |
@@ -258,21 +260,22 @@ Need the I/O ordered inside a device compute stream (a same-stream kernel consum
                   └─ yes → submit → work → wait (async batched io)
 ```
 
-The four families may be mixed freely: one process, and even one batch, can combine requests for different GPU devices and plain CPU buffers, all sharing the same worker pool.
+The four families may be mixed freely: one process, and even one batch, can combine requests for different GPU devices and plain CPU buffers.
 
 ### Resource consumption
 
 | Resource | Single-request | Sync batch | Async batch | Stream-ordered |
 |---|---|---|---|---|
-| Worker threads | 0 | 4 | 4 | 0 |
+| Worker threads | 0 | 4 | 4 | up to 4 per NVIDIA FULL device, separate from batch |
 | io_uring rings | 0 | 1 per worker (QD 1024; falls back to a pread loop if the ring cannot be created) | 1 per worker (QD 1024; falls back to a pread loop if the ring cannot be created) | 0 |
-| Queue slots | 0 | 1 (held for the call's duration) | 1 per batch, capacity 16 | 0 |
+| Queue slots | 0 | 1 (held for the call's duration) | 1 per batch, capacity 16 | one slot per worker, no waiting queue |
 | Heap allocation per call | 0 | 0 (workers write straight into the caller's array, no copy) | 1 handle + job | 1 small job |
 | GPU memory (FULL) | 0 | 0 | 0 | 0 |
 | GPU memory (STAGING) | staging pool, default 256 MB per device | staging pool, default 256 MB per device | staging pool, default 256 MB per device | n/a |
 | fds | caller-owned, never dup'd | caller-owned, never dup'd | caller-owned, never dup'd | caller-owned, never dup'd |
 
-- The worker pool is created lazily on the process's first batch use, shared process-wide, and reused by both batch APIs.
+- Each stream worker reuses one CUDA graph and event until the last device close. Synchronize streams before closing the device.
+- The batch worker pool is created lazily on the process's first batch use, shared process-wide, and reused by both batch APIs.
 - The I/O engine is also selected lazily. Set `PHXFS_IO_ENGINE=sync` to bypass io_uring at runtime (useful for vendor-driver isolation); `PHXFS_IO_ENGINE=io_uring` requests it explicitly and falls back to sync if unavailable.
 - No NUMA pinning: P2P DMA never touches host RAM, so pinning would only pick the wrong node.
 - fork(): the pool is lazily re-created in the child, but the parent's P2P mappings and device fds are **not** inherited across fork. Use spawn for multi-process (re-open and re-register in the child), and wait/destroy all outstanding async handles before forking.

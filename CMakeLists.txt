@@ -81,7 +81,7 @@ foreach(target insmod insmod-full insmod-staging rmmod)
             -P "${PHXFS_ROOT}/cmake/BuildComponent.cmake"
         USES_TERMINAL VERBATIM)
 endforeach()
-foreach(target test_batch_sync test_batch_async)
+foreach(target test_batch_sync test_batch_async test_stream_workers)
     phxfs_target(${target} cpu ${target})
     add_dependencies(${target} libphoenix)
 endforeach()
@@ -114,13 +114,15 @@ set_property(DIRECTORY APPEND PROPERTY ADDITIONAL_CLEAN_FILES
     "${PHXFS_OUTPUT_DIR}/.components/tools"
     "${PHXFS_OUTPUT_DIR}/libphoenix${CMAKE_SHARED_LIBRARY_SUFFIX}"
     "${PHXFS_OUTPUT_DIR}/libphoenix${CMAKE_STATIC_LIBRARY_SUFFIX}")
-foreach(target test_batch_sync test_batch_async bar_holder ${gpu_targets})
+foreach(target test_batch_sync test_batch_async test_stream_workers bar_holder ${gpu_targets})
     set_property(DIRECTORY APPEND PROPERTY ADDITIONAL_CLEAN_FILES
         "${PHXFS_OUTPUT_DIR}/bin/${target}")
 endforeach()
 enable_testing()
 add_test(NAME batch_sync_cpu COMMAND "${PHXFS_OUTPUT_DIR}/bin/test_batch_sync")
 add_test(NAME batch_async_cpu COMMAND "${PHXFS_OUTPUT_DIR}/bin/test_batch_async")
+add_test(NAME stream_workers_cpu COMMAND "${PHXFS_OUTPUT_DIR}/bin/test_stream_workers")
+set_tests_properties(stream_workers_cpu PROPERTIES TIMEOUT 15)
 
 # make install builds the default library, then installs its headers/library.
 install(CODE "set(PHXFS_SETTINGS \"${PHXFS_SETTINGS}\")\nset(PHXFS_COMPONENT library)\nset(PHXFS_TARGET install)\ninclude(\"${PHXFS_ROOT}/cmake/BuildComponent.cmake\")")
