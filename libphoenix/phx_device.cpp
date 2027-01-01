@@ -159,6 +159,8 @@ static void __phxfs_teardown(phxfs_mmap_buffer_t *pb) {
     } else {
         free_phxfs_p2p_map(pb);          /* UNMAP + munmap each registration */
     }
+    if (pb->map_mode == PHX_MAP_MODE_FULL && devconn && devconn->release_full_io)
+        devconn->release_full_io(pb->device_id);
     phx_staging_teardown(pb);            /* free the staging pool (staging mode) */
     phx_host_staging_teardown(pb);   /* free pinned host fallback pool */
     if (pb->bdev_fd >= 0)                /* fd 0 is a valid fd and must be closed too */

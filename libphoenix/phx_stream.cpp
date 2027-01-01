@@ -6,20 +6,9 @@
  * phoenix.h). No stream registration: every submission carries the
  * stream, like cuFileReadAsync / cuFileWriteAsync.
  *
- * libphoenix's DMA is host-driven and invisible to CUDA, so it cannot be
- * a stream op. Instead a single host callback (launch_host_func ==
- * cudaLaunchHostFunc) IS the DMA: CUDA guarantees it runs after the ops
- * enqueued before it and blocks the ops enqueued after it, so read
- * consumers (MAR) and write gathers (WAR) are ordered by construction,
- * and a bare stream sync is always safe. The alternatives were rejected:
- * event bridges enqueue their wait from another thread (racy without
- * drains); cuStreamWaitValue-style memops are documented as invisible to
- * the CUDA scheduler.
- *
- * HARD RULE: the callback must not call CUDA APIs, not even indirectly —
- * libcuda holds internal locks while it runs, so any thread the callback
- * waits on deadlocks the moment that thread enters CUDA. The callback is
- * therefore only xfer() (pread/pwrite) + free().
+ * A FULL transfer may run on a CPU worker only when the connector proves
+ * that work preceding its already-enqueued callback has completed. Otherwise
+ * the callback performs the DMA itself. Neither execution path calls CUDA.
  *
  * Staging-mode buffers go to phx_staging_stream(), which keeps the same
  * rule: its D2D copies are enqueued by the submitting thread, only
@@ -52,9 +41,7 @@ struct phx_stream_job {
     ssize_t     *bytes_done;     /* caller storage, written on completion */
 };
 
-/* Runs when every op previously enqueued on the stream completed, and
- * blocks everything enqueued after it until it returns. See the HARD
- * RULE above: xfer() and free() only. */
+/* Executed exactly once, either inline in the callback or by a worker. */
 static void phx_stream_callback(void *arg) {
     struct phx_stream_job *j = (struct phx_stream_job *)arg;
 
@@ -88,6 +75,7 @@ static int phxfs_stream_io(int fd, void *buf, size_t *nbytes,
         *bytes_done = -ENOMEM;
         return -ENOMEM;
     }
+    int device_id = -1;
     j->fd = fd;
     j->op = op;
     j->nbytes = nb;
@@ -102,7 +90,6 @@ static int phxfs_stream_io(int fd, void *buf, size_t *nbytes,
      * contract in phoenix.h. */
     {
         phxfs_p2p_map_t *node = NULL;
-        int device_id = -1;
         for (int d = 0; d < g_device_count; d++) {
             if (!mbuffer[d].init_stat)
                 continue;
@@ -156,9 +143,20 @@ static int phxfs_stream_io(int fd, void *buf, size_t *nbytes,
         }
     }
 
-    /* The callback IS the whole DMA; the host-function semantics order it
-     * after the caller's gathers and before the caller's consumers. */
-    int rc = devconn->launch_host_func(stream, phx_stream_callback, j);
+    int rc;
+    if (device_id >= 0 && devconn->launch_full_io) {
+        // A callback can finish before its launching thread returns. Keep
+        // the cached graphs alive through the submitter's last access too.
+        auto *device = dev_get(device_id);
+        if (device) {
+            rc = devconn->launch_full_io(device_id, stream, phx_stream_callback, j);
+            dev_put(device);
+        } else {
+            rc = -ENODEV;
+        }
+    } else {
+        rc = devconn->launch_host_func(stream, phx_stream_callback, j);
+    }
     if (rc != 0) {
         free(j);
         *bytes_done = rc;

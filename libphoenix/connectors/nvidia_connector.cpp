@@ -31,6 +31,11 @@
 
 #include "devconnector.h"
 
+#ifdef PHXFS_NVIDIA
+#include <new>
+#include "stream_workers.h"
+#endif
+
 #define NV_MAX_GPUS 64        /* CUDA-GPU cache size */
 /* sysfs scan bound: must match PHXFS_MAX_DEVICES and the kernel's 16-device
  * table, so find_device() can resolve GPU indices 0..15. */
@@ -415,6 +420,97 @@ static int nvidia_init(void)
 #endif
 }
 
+#ifdef PHXFS_NVIDIA
+namespace {
+// Each worker slot owns a separate executable graph. The node argument always
+// points to that slot. Only the submitting thread uses these CUDA handles.
+class IoGraph {
+    cudaEvent_t marker = nullptr;
+    cudaGraphExec_t exec = nullptr;
+
+    bool build(void (*fn)(void *), void *arg) {
+        cudaGraph_t graph = nullptr;
+        cudaGraphNode_t record, host;
+        cudaHostNodeParams params{fn, arg};
+        if (cudaEventCreateWithFlags(&marker, cudaEventDisableTiming) != cudaSuccess)
+            return false;
+        bool ok = cudaGraphCreate(&graph, 0) == cudaSuccess &&
+                  cudaGraphAddEventRecordNode(&record, graph, nullptr, 0,
+                                              marker) == cudaSuccess &&
+                  cudaGraphAddHostNode(&host, graph, &record, 1,
+                                       &params) == cudaSuccess &&
+                  cudaGraphInstantiateWithFlags(&exec, graph, 0) == cudaSuccess;
+        if (graph)
+            cudaGraphDestroy(graph);
+        if (!ok) {
+            cudaEventDestroy(marker);
+            marker = nullptr;
+        }
+        return ok;
+    }
+
+public:
+    ~IoGraph() {
+        if (exec)
+            cudaGraphExecDestroy(exec);
+        if (marker)
+            cudaEventDestroy(marker);
+    }
+
+    int launch(void *stream, void (*fn)(void *), void *arg, bool *ready) {
+        if (!exec && !build(fn, arg))
+            return nvidia_launch_host_func(stream, fn, arg);
+
+        // A single launch fixes the position of BOTH the readiness event
+        // and the host node. Query only the event recorded by this launch.
+        // Never submit another callback once a launch has been attempted.
+        if (cudaGraphLaunch(exec, static_cast<cudaStream_t>(stream)) != cudaSuccess)
+            return -EIO;
+        *ready = cudaEventQuery(marker) == cudaSuccess;
+        return 0;
+    }
+};
+
+using IoWorkers = phx::StreamWorkers<IoGraph>;
+static IoWorkers *io_workers[NV_MAX_GPUS];
+static pthread_mutex_t io_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void nvidia_release_full_io(int device_id)
+{
+    pthread_mutex_lock(&io_lock);
+    auto *workers = io_workers[device_id];
+    io_workers[device_id] = nullptr;
+    pthread_mutex_unlock(&io_lock);
+    delete workers;
+}
+
+static int nvidia_launch_full_io(int device_id, void *stream,
+                                  void (*fn)(void *), void *arg)
+{
+    auto s = static_cast<cudaStream_t>(stream);
+    int current;
+    unsigned flags;
+    cudaStreamCaptureStatus capture;
+    if (s == cudaStreamLegacy || s == cudaStreamPerThread ||
+        cudaGetDevice(&current) != cudaSuccess || current != device_id ||
+        cudaStreamGetFlags(s, &flags) != cudaSuccess ||
+        !(flags & cudaStreamNonBlocking) ||
+        cudaStreamIsCapturing(s, &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone)
+        return nvidia_launch_host_func(stream, fn, arg);
+
+    pthread_mutex_lock(&io_lock);
+    if (!io_workers[device_id])
+        io_workers[device_id] = new (std::nothrow) IoWorkers;
+    auto *workers = io_workers[device_id];
+    pthread_mutex_unlock(&io_lock);
+    if (!workers)
+        return nvidia_launch_host_func(stream, fn, arg);
+    return workers->launch(nvidia_launch_host_func, stream, fn, arg);
+}
+} // namespace
+#endif
+
 static struct devconn_ops nvidia_devconn = {
 #ifdef PHXFS_ILUVATAR
     .name         = "iluvatar",
@@ -444,6 +540,10 @@ static struct devconn_ops nvidia_devconn = {
 #else
     .range_push   = NULL,
     .range_pop    = NULL,
+#endif
+#ifdef PHXFS_NVIDIA
+    .launch_full_io = nvidia_launch_full_io,
+    .release_full_io = nvidia_release_full_io,
 #endif
 };
 
